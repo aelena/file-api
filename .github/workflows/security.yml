@@ -69,18 +69,48 @@ jobs:
       # The threshold is deliberately "any": this library is handed untrusted
       # files by design, so a low-severity parser bug in a dependency is not a
       # low-severity problem here.
+      #
+      # `dotnet list` ignores NuGetAuditSuppress, so the accepted-risk list in
+      # Directory.Build.props is applied here by hand: a suppressed advisory is
+      # reported as a warning, anything else fails the job. One list, not two.
       - name: Vulnerable packages
         shell: bash
         run: |
           set -o pipefail
-          report=$(dotnet list Aelena.FileApi.sln package --vulnerable --include-transitive 2>&1)
-          echo "$report"
+          dotnet list Aelena.FileApi.sln package --vulnerable --include-transitive 2>&1
 
-          if echo "$report" | grep -qiE '^[[:space:]]+> '; then
-            echo "::error::Vulnerable package(s) found. See the table above."
+          found=$(dotnet list Aelena.FileApi.sln package --vulnerable --include-transitive --format json \
+            | jq -r '[.projects[].frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?)
+                      | .id as $id | .resolvedVersion as $v
+                      | .vulnerabilities[]? | "\($id) \($v) \(.advisoryurl)"] | unique[]')
+          suppressed=$(grep -oE 'NuGetAuditSuppress Include="[^"]+"' Directory.Build.props \
+            | sed -E 's/.*Include="([^"]+)"/\1/' || true)
+
+          # Guarded: an empty pattern list given to grep -f matches every line,
+          # which would wave every advisory through.
+          if [ -n "$suppressed" ]; then
+            accepted=$(echo "$found" | grep -Ff <(echo "$suppressed") || true)
+            blocking=$(echo "$found" | grep -vFf <(echo "$suppressed") | grep . || true)
+          else
+            accepted=""
+            blocking="$found"
+          fi
+
+          while read -r line; do
+            [ -n "$line" ] && echo "::warning::Suppressed in Directory.Build.props (accepted risk): $line"
+          done <<< "$accepted"
+
+          # A suppression nothing matches any more is dead weight; say so.
+          while read -r url; do
+            [ -n "$url" ] && ! echo "$found" | grep -qF "$url" \
+              && echo "::notice::No longer reported, remove from Directory.Build.props: $url"
+          done <<< "$suppressed"
+
+          if [ -n "$blocking" ]; then
+            while read -r line; do echo "::error::Vulnerable package: $line"; done <<< "$blocking"
             exit 1
           fi
-          echo "OK: no vulnerable packages"
+          echo "OK: no vulnerable packages outside the accepted-risk list"
 
       # Deprecation is not a vulnerability and must not block a build, but it is
       # how a package stops receiving fixes, so it is surfaced every run.
@@ -118,10 +148,12 @@ jobs:
     continue-on-error: true
 
     env:
-      # ghcr.io rate-limits anonymous pulls of the vulnerability database hard
-      # enough to fail a job outright. These mirrors do not.
-      TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2
-      TRIVY_JAVA_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-java-db:1
+      # Every registry that hosts the vulnerability database rate-limits
+      # anonymous pulls at some point (ghcr.io and public.ecr.aws have both
+      # failed this job with TOOMANYREQUESTS). Trivy tries a comma-separated
+      # list in order, so one throttled mirror no longer fails the scan.
+      TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db:2,public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+      TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db:1,public.ecr.aws/aquasecurity/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1
 
     steps:
       - uses: actions/checkout@v7
@@ -159,9 +191,29 @@ jobs:
           output: trivy.sarif
           severity: LOW,MEDIUM,HIGH,CRITICAL
 
+      # A finding from an SBOM scan has no source file, and Code Scanning
+      # rejects a SARIF result without one ("expected artifact location").
+      # Each such result is pointed at Directory.Packages.props, which is where
+      # the version that needs changing is actually declared.
+      - name: Give SBOM findings a file location
+        if: always() && hashFiles('trivy.sarif') != ''
+        shell: bash
+        run: |
+          jq '(.runs[].results[]?) |= (
+                .locations = ((.locations // []) | if length == 0 then [{}] else . end
+                  | map(.physicalLocation.artifactLocation.uri |=
+                          (if (. // "") == "" then "Directory.Packages.props" else . end)
+                        | .physicalLocation.artifactLocation |= del(.uriBaseId)
+                        | .physicalLocation.region //= {startLine: 1})))' trivy.sarif > trivy.fixed.sarif
+          mv trivy.fixed.sarif trivy.sarif
+          jq -r '.runs[].results[]? | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri)  \(.message.text | split("\n")[0])"' trivy.sarif
+
+      # Only when the scan produced a report. Without the guard, any earlier
+      # failure (a restore error, a throttled database pull) is followed by a
+      # second "Path does not exist: trivy.sarif" error that reads as the cause.
       - name: Publish the findings
         uses: github/codeql-action/upload-sarif@v4
-        if: always()
+        if: always() && hashFiles('trivy.sarif') != ''
         with:
           sarif_file: trivy.sarif
           category: trivy
