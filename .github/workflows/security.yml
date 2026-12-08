@@ -191,6 +191,23 @@ jobs:
           output: trivy.sarif
           severity: LOW,MEDIUM,HIGH,CRITICAL
 
+      # A finding from an SBOM scan has no source file, and Code Scanning
+      # rejects a SARIF result without one ("expected artifact location").
+      # Each such result is pointed at Directory.Packages.props, which is where
+      # the version that needs changing is actually declared.
+      - name: Give SBOM findings a file location
+        if: always() && hashFiles('trivy.sarif') != ''
+        shell: bash
+        run: |
+          jq '(.runs[].results[]?) |= (
+                .locations = ((.locations // []) | if length == 0 then [{}] else . end
+                  | map(.physicalLocation.artifactLocation.uri |=
+                          (if (. // "") == "" then "Directory.Packages.props" else . end)
+                        | .physicalLocation.artifactLocation |= del(.uriBaseId)
+                        | .physicalLocation.region //= {startLine: 1})))' trivy.sarif > trivy.fixed.sarif
+          mv trivy.fixed.sarif trivy.sarif
+          jq -r '.runs[].results[]? | "\(.ruleId)  \(.locations[0].physicalLocation.artifactLocation.uri)  \(.message.text | split("\n")[0])"' trivy.sarif
+
       # Only when the scan produced a report. Without the guard, any earlier
       # failure (a restore error, a throttled database pull) is followed by a
       # second "Path does not exist: trivy.sarif" error that reads as the cause.
